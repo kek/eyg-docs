@@ -1,0 +1,13 @@
+#!/bin/sh
+# Run eyg/main.eyg on the Gleam host, from whichever folder we are in.
+set -eu
+root=$(dirname "$(dirname "$(readlink -f "$0")")")
+ebin="$root/build/dev/erlang"
+if [ ! -e "$ebin/eyg_docs/ebin/eyg_docs.beam" ]; then
+  (cd "$root" && gleam build) >&2
+fi
+EYG_DOCS_PROGRAM="${EYG_DOCS_PROGRAM:-$root/eyg/main.eyg}"
+export EYG_DOCS_PROGRAM
+export ERL_CRASH_DUMP_SECONDS=0
+exec erl +Bd -noshell -kernel logger_level critical -pa "$ebin"/*/ebin \
+  -eval '{ok, _} = application:ensure_all_started(eyg_docs), eyg_docs:main()' -extra "$@"

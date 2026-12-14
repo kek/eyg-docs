@@ -1,0 +1,258 @@
+// The eyg-docs command. Run it with bin/eyg-docs, as it performs effects that
+// the `eyg` command does not have.
+
+let docs = import "./docs.eyg"
+let {list, join, concat, not, resolve, is_empty, at_most, all} = import "./text.eyg"
+
+let help = "eyg-docs — browse the API of EYG packages and files
+
+usage: eyg-docs [options] [file or folder...]
+
+Shows the builtins, every package on the hub, and the .eyg files you name
+(default: the current folder). Files reload in the browser when they change.
+
+options:
+  -p, --port <n>    port to listen on (default: 4400)
+  -o, --out <file>  write a single HTML file instead of starting a server
+  -h, --help        show this message
+
+environment:
+  EYG_ORIGIN        the hub to list packages from (default: https://eyg.run)
+"
+
+let log = (message) -> { perform StandardError(!string_append(message, "\n")) }
+
+let fail = (reason) -> {
+  let _ = log(!string_append("error: ", reason))
+  !never(perform Exit(1))
+}
+
+let expect = (result) -> {
+  match result {
+    Ok(value) -> { value }
+    Error(reason) -> { fail(reason) }
+  }
+}
+
+// Arguments
+
+let options = [
+  {long: "--port", short: "-p", set: (value, found) -> { {port: value, ..found} }},
+  {long: "--out", short: "-o", set: (value, found) -> { {out: value, ..found} }}
+]
+
+// Read the arguments into `{port, out, help, paths}`.
+let parse_arguments = (arguments) -> {
+  let find = (test) -> { list.find(test, options) }
+  let add_path = (path, found) -> { {paths: list.append(found.paths, [path]), ..found} }
+
+  !fix((self, arguments, found) -> {
+    match !list_pop(arguments) {
+      Error(_) -> { found }
+      Ok({head, tail}) -> {
+        match list.contains(["-h", "--help"], head) {
+          True(_) -> { self(tail, {help: True({}), ..found}) }
+          False(_) -> {
+            match find(({long, short}) -> { list.contains([long, short], head) }) {
+              Ok({set}) -> {
+                match !list_pop(tail) {
+                  Ok({head: value, tail}) -> { self(tail, set(value, found)) }
+                  Error(_) -> { fail(!string_append(head, " needs a value")) }
+                }
+              }
+              Error(_) -> {
+                // As in --port=4400
+                let {head: name, tail: values} = !string_split(head, "=")
+                match find(({long}) -> { all([!equal(long, name), !string_starts_with(head, concat([long, "="]))]) }) {
+                  Ok({set}) -> { self(tail, set(join(values, "="), found)) }
+                  Error(_) -> {
+                    match !equal(head, "--") {
+                      True(_) -> { !list_fold(tail, found, add_path) }
+                      False(_) -> {
+                        match all([!string_starts_with(head, "-"), not(!equal(head, "-"))]) {
+                          True(_) -> { fail(!string_append("unknown option ", head)) }
+                          False(_) -> { self(tail, add_path(head, found)) }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  })(arguments, {port: "4400", out: "", help: False({}), paths: []})
+}
+
+let parse_port = (text) -> {
+  match !int_parse(text) {
+    Error(_) -> { fail(!string_append("not a port: ", text)) }
+    Ok(port) -> {
+      match all([at_most(0, port), at_most(port, 65535)]) {
+        True(_) -> { port }
+        False(_) -> { fail(!string_append("not a port: ", text)) }
+      }
+    }
+  }
+}
+
+// Loading
+
+let load_published = (_) -> {
+  let origin = match perform Env("EYG_ORIGIN") {
+    Some(origin) -> { origin }
+    None(_) -> { "https://eyg.run" }
+  }
+  let packages = match docs.list_packages(origin) {
+    Ok(packages) -> { packages }
+    Error(reason) -> {
+      let _ = log(concat(["warning: could not list packages, showing @standard only (", reason, ")"]))
+      [{name: "standard", version: 0}]
+    }
+  }
+  list.append(docs.describe_packages(packages), [docs.describe_builtins({})])
+}
+
+let load_files = (files) -> {
+  {stamp: docs.stamp(files), modules: docs.describe_files(files)}
+}
+
+// Relative paths start from the folder of the source file they are in.
+let read_page = (_) -> {
+  match perform ReadFile({path: "page.html", offset: 0, limit: 10000000}) {
+    Error(reason) -> { Error(reason) }
+    Ok(bytes) -> {
+      match !string_from_binary(bytes) {
+        Ok(text) -> { Ok(text) }
+        Error(_) -> { Error("page.html is not UTF-8") }
+      }
+    }
+  }
+}
+
+// The page holds its data as JSON. `<` is escaped so that no text in there can
+// end the script element.
+let render = (modules, stamp) -> {
+  let page = expect(read_page({}))
+  let data = concat(["{\"modules\":", docs.encode(modules), ",\"stamp\":", stamp, "}"])
+  let data = !string_replace(data, "<", "\\u003c")
+  match !string_split_once(page, "/*DATA*/null") {
+    Ok({pre, post}) -> { concat([pre, data, post]) }
+    Error(_) -> { fail("page.html has nowhere to put the data") }
+  }
+}
+
+// Serving
+
+let respond = (status, type, body) -> {
+  perform Respond({
+    status,
+    headers: [
+      {key: "content-type", value: !string_append(type, "; charset=utf-8")},
+      {key: "cache-control", value: "no-store"}
+    ],
+    body: !string_to_binary(body)
+  })
+}
+
+// Answer requests one by one. `files` is what we know about the files, which
+// is brought up to date when a page is asked for after they changed.
+let serve = (paths, published, files) -> {
+  !fix((self, files) -> {
+    let request = perform Accept({})
+    // Refuse other host names, so a web page cannot read local files' docs
+    // by pointing its own domain at this machine.
+    let host = match list.find(({key}) -> { !equal(key, "host") }, request.headers) {
+      Ok({value}) -> { !string_split(value, ":").head }
+      Error(_) -> { "" }
+    }
+    match list.contains(["localhost", "127.0.0.1"], host) {
+      False(_) -> {
+        let _ = respond(403, "text/plain", "Forbidden")
+        self(files)
+      }
+      True(_) -> {
+        match list.contains(["/", "/stamp"], request.path) {
+          False(_) -> {
+            let _ = respond(404, "text/plain", "Not found")
+            self(files)
+          }
+          True(_) -> {
+            match docs.list_files(paths) {
+              Error(reason) -> {
+                let _ = log(reason)
+                let _ = respond(500, "text/plain", reason)
+                self(files)
+              }
+              Ok(found) -> {
+                let stamp = docs.stamp(found)
+                match !equal(request.path, "/stamp") {
+                  True(_) -> {
+                    let _ = respond(200, "text/plain", stamp)
+                    self(files)
+                  }
+                  False(_) -> {
+                    let files = match !equal(stamp, files.stamp) {
+                      True(_) -> { files }
+                      False(_) -> { load_files(found) }
+                    }
+                    let modules = list.append(files.modules, published)
+                    let _ = respond(200, "text/html", render(modules, docs.encode_string(stamp)))
+                    self(files)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  })(files)
+}
+
+let start = ({port, out, paths}) -> {
+  let port = parse_port(port)
+  let cwd = match perform CWD({}) {
+    Ok(cwd) -> { cwd }
+    Error(_) -> { fail("could not find the current folder") }
+  }
+  let paths = match is_empty(paths) {
+    True(_) -> { [cwd] }
+    False(_) -> { list.map(paths, (path) -> { resolve(cwd, path) }) }
+  }
+  let found = expect(docs.list_files(paths))
+  match !equal(out, "") {
+    False(_) -> {
+      let _ = log("Reading packages…")
+      let published = load_published({})
+      let page = render(list.append(load_files(found).modules, published), "null")
+      let written = perform WriteFile({path: resolve(cwd, out), contents: !string_to_binary(page)})
+      let _ = expect(written)
+      let _ = log(!string_append("Wrote ", out))
+      0
+    }
+    True(_) -> {
+      // Requests that come in while we are reading wait their turn.
+      let port = expect(perform Listen({host: "127.0.0.1", port}))
+      let _ = log(concat(["Docs at http://localhost:", !int_to_string(port)]))
+      let _ = log("Reading packages…")
+      let published = load_published({})
+      serve(paths, published, load_files(found))
+    }
+  }
+}
+
+{
+  script: (arguments) -> {
+    let found = parse_arguments(arguments)
+    match found.help {
+      True(_) -> {
+        let _ = perform StandardOut(help)
+        0
+      }
+      False(_) -> { start(found) }
+    }
+  }
+}

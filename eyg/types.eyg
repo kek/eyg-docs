@@ -1,0 +1,653 @@
+// Parse the types printed by `eyg check`, and print them in a readable form.
+//
+// `eyg check` prints `(List(152) <..153>, (152 <..154>) -> 155 <..154>) -> List(155)`.
+// We show that as `(List(a), (a) -> b) -> List(b)`.
+//
+// EYG has no recursive types, so a tree is kept as a flat list of nodes in
+// reading order. Each node says how many children follow it:
+//
+//   Var(id)                 a type variable
+//   Name({name, size})      `size` arguments
+//   Fn({size, effects})     `size` parameters, then the result
+//   Record(size)            `size` fields, then a Row
+//   Union(size)             `size` fields, then a Row
+//   Field(name)             the type of the field
+//   Row(id)                 the `..id` ending a record or union, or ""
+
+let {list, join, not, at_most, any, concat, repeat, take} = import "./text.eyg"
+
+let fail = (reason) -> { !never(perform Abort(reason)) }
+
+// Parsing
+
+let marks = ["->", "..", "↑", "↓", "(", ")", "{", "}", "[", "]", "<", ">", "|", ",", ":"]
+
+let tokenize = (text) -> {
+  // `->` is hidden while `>` is handled.
+  let text = !string_replace(text, "->", "→")
+  let text = !list_fold(marks, text, (mark, text) -> {
+    match !equal(mark, "->") {
+      True(_) -> { !string_replace(text, "→", " → ") }
+      False(_) -> { !string_replace(text, mark, concat([" ", mark, " "])) }
+    }
+  })
+  let text = !string_replace(!string_replace(text, "\n", " "), "→", "->")
+  let {head, tail} = !string_split(text, " ")
+  list.filter((token) -> { not(!equal(token, "")) }, [head, ..tail])
+}
+
+let next = (tokens) -> {
+  match !list_pop(tokens) {
+    Ok(popped) -> { popped }
+    Error(_) -> { fail("unexpected end of type") }
+  }
+}
+
+let accept = (tokens, token) -> {
+  match !list_pop(tokens) {
+    Error(_) -> { Error({}) }
+    Ok({head, tail}) -> {
+      match !equal(head, token) {
+        True(_) -> { Ok(tail) }
+        False(_) -> { Error({}) }
+      }
+    }
+  }
+}
+
+let expect = (tokens, token) -> {
+  let {head, tail} = next(tokens)
+  match !equal(head, token) {
+    True(_) -> { tail }
+    False(_) -> { fail(concat(["expected ", token, " in type, got ", head])) }
+  }
+}
+
+// Items up to `close`, with an optional `..tail` row variable.
+let row = (tokens, close, separator, item) -> {
+  !fix((self, tokens, items, tail) -> {
+    match accept(tokens, close) {
+      Ok(rest) -> { {items: list.reverse(items), tail, rest} }
+      Error(_) -> {
+        let {items, tail, rest} = match accept(tokens, "..") {
+          Ok(tokens) -> {
+            let {head, tail: rest} = next(tokens)
+            {items, tail: head, rest}
+          }
+          Error(_) -> {
+            let {value, rest} = item(tokens)
+            {items: [value, ..items], tail, rest}
+          }
+        }
+        match accept(rest, separator) {
+          Ok(rest) -> { self(rest, items, tail) }
+          Error(_) -> {
+            let _ = expect(rest, close)
+            self(rest, items, tail)
+          }
+        }
+      }
+    }
+  })(tokens, [], "")
+}
+
+let label = (tokens) -> {
+  let {head, tail} = next(tokens)
+  match list.contains(marks, head) {
+    True(_) -> { fail(!string_append("expected a name in type, got ", head)) }
+    False(_) -> { {head, tail} }
+  }
+}
+
+let type = !fix((self, tokens) -> {
+  let field = (tokens) -> {
+    let {head: name, tail: rest} = label(tokens)
+    let {value, rest} = self(expect(rest, ":"))
+    {value: [Field(name), ..value], rest}
+  }
+
+  let effect = (tokens) -> {
+    let {head: name, tail: rest} = label(tokens)
+    let {rest} = self(expect(expect(rest, "("), "↑"))
+    let {rest} = self(expect(rest, "↓"))
+    {value: name, rest: expect(rest, ")")}
+  }
+
+  let param = (tokens) -> {
+    let {value, rest} = self(tokens)
+    match accept(rest, "<") {
+      Ok(rest) -> {
+        let {items, rest} = row(rest, ">", ",", effect)
+        {value: {type: value, effects: items}, rest}
+      }
+      Error(_) -> { {value: {type: value, effects: []}, rest} }
+    }
+  }
+
+  let fields = (tokens, close, separator, tag) -> {
+    let {items, tail, rest} = row(tokens, close, separator, field)
+    let nodes = list.append(list.flatten(items), [Row(tail)])
+    {value: [tag(list.length(items)), ..nodes], rest}
+  }
+
+  match accept(tokens, "(") {
+    Ok(rest) -> {
+      let {items, rest} = row(rest, ")", ",", param)
+      let {value: result, rest} = self(expect(rest, "->"))
+      let effects = list.flat_map(items, ({effects}) -> { effects })
+      let params = list.flat_map(items, ({type}) -> { type })
+      let fn = Fn({size: list.length(items), effects})
+      {value: [fn, ..list.append(params, result)], rest}
+    }
+    Error(_) -> {
+      match accept(tokens, "{") {
+        Ok(rest) -> { fields(rest, "}", ",", Record) }
+        Error(_) -> {
+          match accept(tokens, "[") {
+            Ok(rest) -> { fields(rest, "]", "|", Union) }
+            Error(_) -> {
+              let {head: name, tail: rest} = label(tokens)
+              match !int_parse(name) {
+                Ok(_) -> { {value: [Var(name)], rest} }
+                Error(_) -> {
+                  match accept(rest, "(") {
+                    Error(_) -> { {value: [Name({name, size: 0})], rest} }
+                    Ok(rest) -> {
+                      let {items, rest} = row(rest, ")", ",", self)
+                      let node = Name({name, size: list.length(items)})
+                      {value: [node, ..list.flatten(items)], rest}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+})
+
+// Read a type, giving `Ok(nodes)` or `Error(reason)`.
+let parse = (text) -> {
+  handle Abort((reason, _resume) -> { Error(reason) }, (_) -> {
+    let {value, rest} = type(tokenize(text))
+    match !list_pop(rest) {
+      Error(_) -> { Ok(value) }
+      Ok({head}) -> { fail(concat(["unexpected ", head, " after type"])) }
+    }
+  })
+}
+
+// Walking
+
+let pop = (nodes) -> {
+  match !list_pop(nodes) {
+    Ok(popped) -> { popped }
+    // Only a list that `parse` did not make can end early.
+    Error(_) -> { {head: Row(""), tail: []} }
+  }
+}
+
+// How many children follow a node.
+let children = match {
+  Var(_) -> { 0 }
+  Name({size}) -> { size }
+  Fn({size}) -> { !int_add(size, 1) }
+  Record(size) -> { !int_add(size, 1) }
+  Union(size) -> { !int_add(size, 1) }
+  Field(_) -> { 1 }
+  Row(_) -> { 0 }
+}
+
+// Separate the first whole type from the nodes after it.
+let split = (nodes) -> {
+  !fix((self, nodes, wanted, taken) -> {
+    match !equal(wanted, 0) {
+      True(_) -> { {type: list.reverse(taken), rest: nodes} }
+      False(_) -> {
+        let {head, tail} = pop(nodes)
+        let wanted = !int_add(!int_subtract(wanted, 1), children(head))
+        self(tail, wanted, [head, ..taken])
+      }
+    }
+  })(nodes, 1, [])
+}
+
+// The first `size` types, and the nodes after them.
+let split_many = !fix((self, nodes, size) -> {
+  match !equal(size, 0) {
+    True(_) -> { {types: [], rest: nodes} }
+    False(_) -> {
+      let {type, rest} = split(nodes)
+      let {types, rest} = self(rest, !int_subtract(size, 1))
+      {types: [type, ..types], rest}
+    }
+  }
+})
+
+let name_and_type = (nodes) -> {
+  let {head, tail} = pop(nodes)
+  match head {
+    Field(name) -> { {name, type: tail} }
+    | (_) -> { {name: "", type: tail} }
+  }
+}
+
+// The fields of a record, or an error if this is another kind of type.
+let record = (nodes) -> {
+  let {head, tail} = pop(nodes)
+  match head {
+    Record(size) -> {
+      let {types, rest} = split_many(tail, size)
+      Ok({fields: list.map(types, name_and_type), closed: !equal(pop(rest).head, Row(""))})
+    }
+    | (_) -> { Error({}) }
+  }
+}
+
+let params = (nodes) -> {
+  let {head, tail} = pop(nodes)
+  match head {
+    Fn({size}) -> { Ok(split_many(tail, size).types) }
+    | (_) -> { Error({}) }
+  }
+}
+
+// Names of the concrete effects a call to this function performs.
+let effects = (nodes) -> {
+  match pop(nodes).head {
+    Fn({effects}) -> {
+      list.reverse(!list_fold(effects, [], (name, seen) -> {
+        match list.contains(seen, name) {
+          True(_) -> { seen }
+          False(_) -> { [name, ..seen] }
+        }
+      }))
+    }
+    | (_) -> { [] }
+  }
+}
+
+// Printing
+
+let alphabet = !string_split("abcdefghijklmnopqrstuvwxyz", "")
+
+// The name of the nth variable: a to z, then a1 to z1, and so on.
+let letter = !fix((self, position, round) -> {
+  match !list_pop(take([alphabet.head, ..alphabet.tail], position).rest) {
+    Error(_) -> { self(!int_subtract(position, 26), !int_add(round, 1)) }
+    Ok({head}) -> {
+      match !equal(round, 0) {
+        True(_) -> { head }
+        False(_) -> { !string_append(head, !int_to_string(round)) }
+      }
+    }
+  }
+})
+
+// The ids of every variable, as often as they occur.
+let variables = (nodes) -> {
+  let ids = list.flat_map(nodes, (node) -> {
+    match node {
+      Var(id) -> { [id] }
+      Row(id) -> { [id] }
+      | (_) -> { [] }
+    }
+  })
+  list.filter((id) -> { not(!equal(id, "")) }, ids)
+}
+
+// Variables that occur more than once. The others say nothing about how parts
+// of the type relate.
+let repeated = (nodes) -> {
+  !list_fold(variables(nodes), {seen: [], twice: []}, (id, {seen, twice}) -> {
+    match list.contains(seen, id) {
+      True(_) -> { {seen, twice: [id, ..twice]} }
+      False(_) -> { {seen: [id, ..seen], twice} }
+    }
+  }).twice
+}
+
+// Replace each union of `True` and `False` with `Boolean`, unless it carries
+// a value that is used elsewhere.
+let name_booleans = (nodes, twice) -> {
+  // The nodes after a `True` or `False` field, if it carries nothing.
+  let bare = (nodes) -> {
+    let {name, type} = name_and_type(nodes)
+    let {type, rest} = split(type)
+    let empty = match pop(type).head {
+      Var(id) -> { not(list.contains(twice, id)) }
+      | (_) -> { !equal(type, [Record(0), Row("")]) }
+    }
+    match empty {
+      True(_) -> { Ok({name, rest}) }
+      False(_) -> { Error({}) }
+    }
+  }
+
+  let boolean = (nodes) -> {
+    match bare(nodes) {
+      Error(_) -> { Error({}) }
+      Ok(one) -> {
+        match bare(one.rest) {
+          Error(_) -> { Error({}) }
+          Ok(two) -> {
+            match list.contains([["True", "False"], ["False", "True"]], [one.name, two.name]) {
+              True(_) -> { Ok(pop(two.rest).tail) }
+              False(_) -> { Error({}) }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  !fix((self, nodes) -> {
+    match !list_pop(nodes) {
+      Error(_) -> { [] }
+      Ok({head, tail}) -> {
+        match !equal(head, Union(2)) {
+          False(_) -> { [head, ..self(tail)] }
+          True(_) -> {
+            match boolean(tail) {
+              Ok(rest) -> { [Name({name: "Boolean", size: 0}), ..self(rest)] }
+              Error(_) -> { [head, ..self(tail)] }
+            }
+          }
+        }
+      }
+    }
+  })(nodes)
+}
+
+// Printing happens in two steps. First a type becomes a document, again as a
+// flat list of nodes in reading order. Then the document is laid out to fit.
+//
+//   Text(string)               shown as it is
+//   Label(string)              goes before the next document
+//   Group({open, size, close}) `size` documents, separated by commas
+//   Choices(size)              `size` documents, separated by bars
+//   Arrow({})                  the parameters, as a Group, then the result
+
+// `output` says whether the type is something a function gives back, rather
+// than something it accepts. `names` are for the outermost parameters.
+let document = (nodes, names) -> {
+  let twice = repeated(nodes)
+  let nodes = name_booleans(nodes, twice)
+
+  let ids = list.flat_map(nodes, (node) -> {
+    match node {
+      Var(id) -> { [id] }
+      Row(id) -> {
+        match list.contains(twice, id) {
+          True(_) -> { [id] }
+          False(_) -> { [] }
+        }
+      }
+      | (_) -> { [] }
+    }
+  })
+  let named = !list_fold(ids, [], (id, named) -> {
+    match any(named, ({key}) -> { !equal(key, id) }) {
+      True(_) -> { named }
+      False(_) -> { [{key: id, value: letter(list.length(named), 0)}, ..named] }
+    }
+  })
+  let name_of = (id) -> {
+    match list.find(({key}) -> { !equal(key, id) }, named) {
+      Ok({value}) -> { value }
+      Error(_) -> { "_" }
+    }
+  }
+
+  // A row variable used only once just means "maybe more". That matters for
+  // what a function accepts, but is noise in what it returns.
+  let tail_of = (nodes, output) -> {
+    let shown = match pop(nodes).head {
+      Row(id) -> {
+        match !equal(id, "") {
+          True(_) -> { [] }
+          False(_) -> {
+            match list.contains(twice, id) {
+              True(_) -> { [Text(!string_append("..", name_of(id)))] }
+              False(_) -> {
+                match output {
+                  True(_) -> { [] }
+                  False(_) -> { [Text("..")] }
+                }
+              }
+            }
+          }
+        }
+      }
+      | (_) -> { [] }
+    }
+    {shown, size: list.length(shown)}
+  }
+
+  let build = !fix((self, nodes, output, names) -> {
+    let {head, tail} = pop(nodes)
+    let group = (open, types, close) -> {
+      let items = list.flat_map(types, (type) -> { self(type, output, []) })
+      [Group({open, size: list.length(types), close}), ..items]
+    }
+    let field = (nodes, before) -> {
+      let {name, type} = name_and_type(nodes)
+      [before(name), ..self(type, output, [])]
+    }
+    match head {
+      Var(id) -> { [Text(name_of(id))] }
+      Name({name, size}) -> {
+        match !equal(size, 0) {
+          True(_) -> { [Text(name)] }
+          False(_) -> { group(!string_append(name, "("), split_many(tail, size).types, ")") }
+        }
+      }
+      Fn({size}) -> {
+        let {types, rest} = split_many(tail, size)
+        let {shown} = !list_fold(types, {shown: [], names}, (type, {shown, names}) -> {
+          let {head: name, tail: names} = match !list_pop(names) {
+            Ok(popped) -> { popped }
+            Error(_) -> { {head: "", tail: []} }
+          }
+          let type = self(type, not(output), [])
+          let type = match !equal(name, "") {
+            True(_) -> { type }
+            False(_) -> { [Label(!string_append(name, ": ")), ..type] }
+          }
+          {shown: list.append(shown, type), names}
+        })
+        let shown = list.append(shown, self(rest, output, []))
+        [Arrow({}), Group({open: "(", size, close: ")"}), ..shown]
+      }
+      Record(size) -> {
+        let {types, rest} = split_many(tail, size)
+        let more = tail_of(rest, output)
+        let fields = list.flat_map(types, (nodes) -> {
+          field(nodes, (name) -> { Label(!string_append(name, ": ")) })
+        })
+        let group = Group({open: "{", size: !int_add(size, more.size), close: "}"})
+        [group, ..list.append(fields, more.shown)]
+      }
+      Union(size) -> {
+        let {types, rest} = split_many(tail, size)
+        let more = tail_of(rest, output)
+        let choices = list.flat_map(types, (nodes) -> {
+          field(nodes, (name) -> {
+            Group({open: !string_append(name, "("), size: 1, close: ")"})
+          })
+        })
+        let size = !int_add(size, more.size)
+        match !equal(size, 0) {
+          True(_) -> { [Text("[]")] }
+          False(_) -> { [Choices(size), ..list.append(choices, more.shown)] }
+        }
+      }
+      // `split` never leaves these at the start of a type.
+      Field(_) -> { [] }
+      Row(_) -> { [] }
+    }
+  })
+  build(nodes, True({}), names)
+}
+
+// Run `print` on `size` documents in turn.
+let each = (documents, size, print) -> {
+  !fix((self, documents, size, texts) -> {
+    match !equal(size, 0) {
+      True(_) -> { {texts: list.reverse(texts), rest: documents} }
+      False(_) -> {
+        let {text, rest} = print(documents)
+        self(rest, !int_subtract(size, 1), [text, ..texts])
+      }
+    }
+  })(documents, size, [])
+}
+
+let pop_document = (documents) -> {
+  match !list_pop(documents) {
+    Ok(popped) -> { popped }
+    Error(_) -> { {head: Text(""), tail: []} }
+  }
+}
+
+// Print a document on one line.
+let flat = !fix((self, documents) -> {
+  let {head, tail} = pop_document(documents)
+  match head {
+    Text(text) -> { {text, rest: tail} }
+    Label(label) -> {
+      let {text, rest} = self(tail)
+      {text: !string_append(label, text), rest}
+    }
+    Group({open, size, close}) -> {
+      let {texts, rest} = each(tail, size, self)
+      {text: concat([open, join(texts, ", "), close]), rest}
+    }
+    Choices(size) -> {
+      let {texts, rest} = each(tail, size, self)
+      {text: join(texts, " | "), rest}
+    }
+    Arrow(_) -> {
+      let params = self(tail)
+      let result = self(params.rest)
+      {text: concat([params.text, " -> ", result.text]), rest: result.rest}
+    }
+  }
+})
+
+let width = 72
+
+// How far along its last line a text ends, if it starts at `column`.
+let column_after = (column, text) -> {
+  let {head, tail} = !string_split(text, "\n")
+  !list_fold(tail, !int_add(column, !string_length(head)), (line, _) -> {
+    !string_length(line)
+  })
+}
+
+// Print a document over as many lines as it needs. `indent` counts levels, and
+// `column` is where on the line it starts.
+let layout = !fix((self, documents, indent, column) -> {
+  let line = flat(documents)
+  let pad = repeat("  ", indent)
+  let inner = (documents) -> {
+    self(documents, !int_add(indent, 1), !int_multiply(2, !int_add(indent, 1)))
+  }
+  // One item per line.
+  let spread = (documents, open, size, close) -> {
+    let {texts, rest} = each(documents, size, inner)
+    let items = list.map(texts, (text) -> { concat([pad, "  ", text, ",\n"]) })
+    {text: concat([open, "\n", concat(items), pad, close]), rest}
+  }
+  match at_most(!int_add(column, !string_length(line.text)), width) {
+    True(_) -> { line }
+    False(_) -> {
+      let {head, tail} = pop_document(documents)
+      match head {
+        Text(_) -> { line }
+        Label(label) -> {
+          let {text, rest} = self(tail, indent, !int_add(column, !string_length(label)))
+          {text: !string_append(label, text), rest}
+        }
+        Choices(size) -> {
+          let {texts, rest} = each(tail, size, inner)
+          let items = list.map(texts, (text) -> { concat(["\n", pad, "  | ", text]) })
+          {text: concat(items), rest}
+        }
+        Group({open, size, close}) -> {
+          let lone_group = match !equal(size, 1) {
+            False(_) -> { False({}) }
+            True(_) -> {
+              match pop_document(tail).head {
+                Group(_) -> { True({}) }
+                | (_) -> { False({}) }
+              }
+            }
+          }
+          match lone_group {
+            // A lone argument hugs its brackets: `Ok({` rather than `Ok(` and `{`.
+            True(_) -> {
+              let {text, rest} = self(tail, indent, !int_add(column, !string_length(open)))
+              {text: concat([open, text, close]), rest}
+            }
+            False(_) -> {
+              match !equal(size, 0) {
+                True(_) -> { line }
+                False(_) -> { spread(tail, open, size, close) }
+              }
+            }
+          }
+        }
+        Arrow(_) -> {
+          let result = flat(flat(tail).rest)
+          let ending = !string_append(" -> ", result.text)
+          let as_is = (_) -> {
+            let params = self(tail, indent, column)
+            let before = !string_append(params.text, " -> ")
+            let result = self(params.rest, indent, column_after(column, before))
+            {text: !string_append(before, result.text), rest: result.rest}
+          }
+          let {head: params, tail: items} = pop_document(tail)
+          // Wrap the parameters if that leaves room for the result on one line.
+          match at_most(!string_length(concat([pad, ")", ending])), width) {
+            False(_) -> { as_is({}) }
+            True(_) -> {
+              match params {
+                Group({open, size, close}) -> {
+                  match !equal(size, 0) {
+                    True(_) -> { as_is({}) }
+                    False(_) -> {
+                      let {text} = spread(items, open, size, close)
+                      {text: !string_append(text, ending), rest: result.rest}
+                    }
+                  }
+                }
+                | (_) -> { as_is({}) }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+})
+
+// Remove the spaces at the end of every line.
+let trim_lines = !fix((self, text) -> {
+  let shorter = !string_replace(text, " \n", "\n")
+  match !equal(shorter, text) {
+    True(_) -> { text }
+    False(_) -> { self(shorter) }
+  }
+})
+
+// Print a type with letters for variables and effects left out. `names` are
+// parameter names for the outermost function, or "" where there is none.
+let show = (nodes, names) -> {
+  let {text} = layout(document(nodes, names), 0, 0)
+  trim_lines(text)
+}
+
+{parse, show, effects, record, params}

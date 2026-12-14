@@ -1,0 +1,224 @@
+// Small helpers for strings, lists and paths.
+
+let {list, string} = @standard:1:baguqeerahlbgfg7wjjdjguypivmsdcvh3e2vs4lhiafdbbtl3duxfuzv2eja
+
+let not = (bool) -> {
+  match bool {
+    True(_) -> { False({}) }
+    False(_) -> { True({}) }
+  }
+}
+
+let is_empty = (items) -> {
+  match !list_pop(items) {
+    Ok(_) -> { False({}) }
+    Error(_) -> { True({}) }
+  }
+}
+
+let at_most = (a, b) -> {
+  match !int_compare(a, b) {
+    Gt(_) -> { False({}) }
+    | (_) -> { True({}) }
+  }
+}
+
+let any = (items, test) -> {
+  match list.find(test, items) {
+    Ok(_) -> { True({}) }
+    Error(_) -> { False({}) }
+  }
+}
+
+// Whether at least one, or every one, of a list of booleans is true.
+let either = (bools) -> { any(bools, (bool) -> { bool }) }
+let all = (bools) -> { not(any(bools, not)) }
+
+// Join many strings with nothing in between.
+let concat = string.concat
+
+let lines = (text) -> {
+  let {head, tail} = !string_split(text, "\n")
+  [head, ..tail]
+}
+
+let repeat = !fix((self, text, times) -> {
+  match at_most(times, 0) {
+    True(_) -> { "" }
+    False(_) -> { !string_append(text, self(text, !int_subtract(times, 1))) }
+  }
+})
+
+// What follows `prefix`, if the text starts with it.
+let after = (text, prefix) -> {
+  match !string_starts_with(text, prefix) {
+    False(_) -> { Error({}) }
+    True(_) -> {
+      match !string_split_once(text, prefix) {
+        Ok({post}) -> { Ok(post) }
+        Error(_) -> { Error({}) }
+      }
+    }
+  }
+}
+
+let is_space = (char) -> { list.contains([" ", "\t", "\r", "\n"], char) }
+
+let drop_spaces = !fix((self, chars) -> {
+  match !list_pop(chars) {
+    Ok({head, tail}) -> {
+      match is_space(head) {
+        True(_) -> { self(tail) }
+        False(_) -> { chars }
+      }
+    }
+    Error(_) -> { [] }
+  }
+})
+
+let characters = (text) -> {
+  let {head, tail} = !string_split(text, "")
+  [head, ..tail]
+}
+
+let trim_start = (text) -> { concat(drop_spaces(characters(text))) }
+
+let trim = (text) -> {
+  let reversed = drop_spaces(list.reverse(drop_spaces(characters(text))))
+  concat(list.reverse(reversed))
+}
+
+let between = (byte, low, high) -> {
+  match at_most(low, byte) {
+    True(_) -> { at_most(byte, high) }
+    False(_) -> { False({}) }
+  }
+}
+
+// Letters, digits and underscores, with at least one of them.
+let is_word = (text) -> {
+  let bytes = !string_to_binary(text)
+  match !equal(!binary_size(bytes), 0) {
+    True(_) -> { False({}) }
+    False(_) -> {
+      !binary_fold(bytes, True({}), (byte, ok) -> {
+        match ok {
+          False(_) -> { False({}) }
+          True(_) -> {
+            either([
+              between(byte, 48, 57),
+              between(byte, 65, 90),
+              between(byte, 97, 122),
+              !equal(byte, 95)
+            ])
+          }
+        }
+      })
+    }
+  }
+}
+
+// Alphabetical, ignoring case unless that is the only difference.
+let comes_first = (a, b) -> {
+  let compare = (a, b) -> { !binary_compare(!string_to_binary(a), !string_to_binary(b)) }
+  match compare(!string_lowercase(a), !string_lowercase(b)) {
+    Lt(_) -> { True({}) }
+    Gt(_) -> { False({}) }
+    Eq(_) -> {
+      match compare(a, b) {
+        Gt(_) -> { False({}) }
+        | (_) -> { True({}) }
+      }
+    }
+  }
+}
+
+// Insert into a list that is sorted by name.
+let insert = !fix((self, item, sorted) -> {
+  match !list_pop(sorted) {
+    Error(_) -> { [item] }
+    Ok({head, tail}) -> {
+      match comes_first(item.name, head.name) {
+        True(_) -> { [item, ..sorted] }
+        False(_) -> { [head, ..self(item, tail)] }
+      }
+    }
+  }
+})
+
+let sort_by_name = (items) -> { !list_fold(items, [], insert) }
+
+// Split a list into its first `size` items and the rest.
+let take = !fix((self, items, size) -> {
+  match at_most(size, 0) {
+    True(_) -> { {taken: [], rest: items} }
+    False(_) -> {
+      match !list_pop(items) {
+        Error(_) -> { {taken: [], rest: []} }
+        Ok({head, tail}) -> {
+          let {taken, rest} = self(tail, !int_subtract(size, 1))
+          {taken: [head, ..taken], rest}
+        }
+      }
+    }
+  }
+})
+
+// Pair up two lists, stopping at the end of the shorter one.
+let zip = (left, right) -> {
+  let {pairs} = !list_fold(left, {pairs: [], right}, (item, {pairs, right}) -> {
+    match !list_pop(right) {
+      Ok({head, tail}) -> { {pairs: [{left: item, right: head}, ..pairs], right: tail} }
+      Error(_) -> { {pairs, right} }
+    }
+  })
+  list.reverse(pairs)
+}
+
+// Make a path absolute, and resolve any `.` and `..` in it.
+let resolve = (directory, path) -> {
+  let full = match !string_starts_with(path, "/") {
+    True(_) -> { path }
+    False(_) -> { concat([directory, "/", path]) }
+  }
+  let {head, tail} = !string_split(full, "/")
+  let parts = !list_fold([head, ..tail], [], (part, parts) -> {
+    match list.contains(["", "."], part) {
+      True(_) -> { parts }
+      False(_) -> {
+        match !equal(part, "..") {
+          False(_) -> { [part, ..parts] }
+          True(_) -> {
+            match !list_pop(parts) {
+              Ok({tail}) -> { tail }
+              Error(_) -> { [] }
+            }
+          }
+        }
+      }
+    }
+  })
+  !string_append("/", string.join(list.reverse(parts), "/"))
+}
+
+{
+  list,
+  join: string.join,
+  not,
+  is_empty,
+  at_most,
+  any,
+  either,
+  all,
+  concat,
+  lines,
+  repeat,
+  after,
+  trim_start,
+  trim,
+  is_word,
+  sort_by_name,
+  take,
+  zip,
+  resolve
+}

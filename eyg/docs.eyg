@@ -1,0 +1,725 @@
+// Collect documentation by asking the `eyg` command about packages and files.
+//
+// Types come from `eyg check`. Parameter names come from `eyg eval`, which
+// prints a function as `fn(list) { ... }`: giving it a dummy argument reveals
+// the name of the next one. `eyg eval` runs without side effects.
+//
+// `perform Eyg(commands)` runs a batch of commands side by side, so each step
+// below is done for every module at once.
+
+let json = @json:1:baguqeeraxtawxsrbnchzs5pvkq5ro33o6ze3ni7654aibhm4ygqple2lajka
+let types = import "./types.eyg"
+let {
+  list, join, not, is_empty, at_most, any, either, all, concat, lines, after, trim_start,
+  trim, is_word, sort_by_name, take, zip
+} = import "./text.eyg"
+
+// Fetching
+
+let parse_origin = (url) -> {
+  let {scheme, rest} = match after(url, "http://") {
+    Ok(rest) -> { {scheme: HTTP({}), rest} }
+    Error(_) -> {
+      match after(url, "https://") {
+        Ok(rest) -> { {scheme: HTTPS({}), rest} }
+        Error(_) -> { {scheme: HTTPS({}), rest: url} }
+      }
+    }
+  }
+  let rest = !string_split(rest, "/").head
+  match !string_split_once(rest, ":") {
+    Error(_) -> { {scheme, host: rest, port: None({})} }
+    Ok({pre, post}) -> {
+      match !int_parse(post) {
+        Ok(port) -> { {scheme, host: pre, port: Some(port)} }
+        Error(_) -> { {scheme, host: pre, port: None({})} }
+      }
+    }
+  }
+}
+
+let get = ({scheme, host, port}, path, query) -> {
+  let request = {
+    method: GET({}),
+    scheme,
+    host,
+    port,
+    path,
+    query,
+    headers: [],
+    body: !string_to_binary("")
+  }
+  match perform Fetch(request) {
+    Error(reason) -> { Error(concat([host, path, ": ", reason])) }
+    Ok({status, body}) -> {
+      match !int_divide(status, 100) {
+        Error(_) -> { Error("") }
+        Ok(class) -> {
+          match !equal(class, 2) {
+            True(_) -> { Ok(body) }
+            False(_) -> { Error(concat([host, path, " answered ", !int_to_string(status)])) }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Every package in the hub's public release log, at its latest version.
+let list_packages = (origin) -> {
+  let origin = parse_origin(origin)
+
+  let page = json.decode.object(json.decode.field(
+    "entries",
+    json.decode.list(json.decode.object((entry) -> {
+      {
+        cursor: json.decode.field("cursor", json.decode.integer, entry),
+        kind: json.decode.field("type", json.decode.string, entry),
+        payload: json.decode.field("payload", json.decode.string, entry)
+      }
+    }))
+  ))
+  let release = json.decode.object(json.decode.field(
+    "content",
+    json.decode.object((content) -> {
+      {
+        name: json.decode.field("package", json.decode.string, content),
+        version: json.decode.field("version", json.decode.integer, content)
+      }
+    })
+  ))
+
+  // Insert a release, unless a later one of the same package is there.
+  let add = (found, new) -> {
+    match any(found, (old) -> { !equal(old.name, new.name) }) {
+      False(_) -> { [new, ..found] }
+      True(_) -> {
+        list.map(found, (old) -> {
+          match !equal(old.name, new.name) {
+            False(_) -> { old }
+            True(_) -> {
+              match at_most(new.version, old.version) {
+                True(_) -> { old }
+                False(_) -> { new }
+              }
+            }
+          }
+        })
+      }
+    }
+  }
+
+  !fix((self, since, found) -> {
+    let query = Some(!string_append("since=", !int_to_string(since)))
+    match get(origin, "/packages/pull", query) {
+      Error(reason) -> { Error(reason) }
+      Ok(body) -> {
+        match json.parse_bytes(body, page) {
+          Error(reason) -> { Error(reason) }
+          Ok(entries) -> {
+            let {found, last} = !list_fold(entries, {found, last: since}, (entry, {found, last}) -> {
+              let last = entry.cursor
+              match !equal(entry.kind, "release") {
+                False(_) -> { {found, last} }
+                True(_) -> {
+                  match json.parse(entry.payload, release) {
+                    Ok(new) -> { {found: add(found, new), last} }
+                    Error(_) -> { {found, last} }
+                  }
+                }
+              }
+            })
+            match at_most(last, since) {
+              True(_) -> { Ok(sort_by_name(found)) }
+              False(_) -> { self(last, found) }
+            }
+          }
+        }
+      }
+    }
+  })(0, [])
+}
+
+// Finding files
+
+let ignored = ["node_modules", "build", "dist"]
+
+// The .eyg files under each path, named from the folder each was found in.
+// Gives `Error` if one of the paths cannot be read.
+let list_files = (paths) -> {
+  let fail = (path, reason) -> { !never(perform Abort(concat([path, ": ", reason]))) }
+
+  let walk = !fix((self, path, name, found) -> {
+    match perform Stat(path) {
+      Error(reason) -> { fail(path, reason) }
+      Ok({type, size, modified}) -> {
+        match type {
+          Directory(_) -> {
+            match perform ReadDirectory(path) {
+              Error(reason) -> { fail(path, reason) }
+              Ok(entries) -> {
+                !list_fold(entries, found, (entry, found) -> {
+                  let is_directory = match entry.type {
+                    Directory(_) -> { True({}) }
+                    File(_) -> { False({}) }
+                  }
+                  let hidden = !string_starts_with(entry.name, ".")
+                  let skipped = either([hidden, list.contains(ignored, entry.name)])
+                  let wanted = either([is_directory, !string_ends_with(entry.name, ".eyg")])
+                  match all([not(skipped), wanted]) {
+                    False(_) -> { found }
+                    True(_) -> {
+                      let name = match !equal(name, "") {
+                        True(_) -> { entry.name }
+                        False(_) -> { concat([name, "/", entry.name]) }
+                      }
+                      self(concat([path, "/", entry.name]), name, found)
+                    }
+                  }
+                })
+              }
+            }
+          }
+          File(_) -> {
+            // A file given by itself is named after its last part.
+            let name = match !equal(name, "") {
+              False(_) -> { name }
+              True(_) -> {
+                let {head, tail} = !string_split(path, "/")
+                !list_fold(tail, head, (part, _) -> { part })
+              }
+            }
+            let others = list.filter((other) -> { not(!equal(other.path, path)) }, found)
+            let changed = join([!int_to_string(modified), !int_to_string(size)], "-")
+            [{path, name, changed}, ..others]
+          }
+          Other(_) -> { found }
+        }
+      }
+    }
+  })
+
+  handle Abort((reason, _resume) -> { Error(reason) }, (_) -> {
+    Ok(sort_by_name(!list_fold(paths, [], (path, found) -> { walk(path, "", found) })))
+  })
+}
+
+// Changes whenever the docs of these files could.
+let stamp = (files) -> {
+  join(list.map(files, ({name, changed}) -> { concat([name, ":", changed]) }), "\n")
+}
+
+let read = (path) -> {
+  match perform ReadFile({path, offset: 0, limit: 100000000}) {
+    Error(reason) -> { Error(reason) }
+    Ok(bytes) -> {
+      match !string_from_binary(bytes) {
+        Ok(text) -> { Ok(text) }
+        Error(_) -> { Error("not UTF-8") }
+      }
+    }
+  }
+}
+
+// `//` comments directly above `let name =` or `name:` in a source file.
+let comments_in = (source) -> {
+  let word_before = (line, mark) -> {
+    match !string_split_once(line, mark) {
+      Error(_) -> { Error({}) }
+      Ok({pre}) -> {
+        let word = trim(pre)
+        match is_word(word) {
+          True(_) -> { Ok(word) }
+          False(_) -> { Error({}) }
+        }
+      }
+    }
+  }
+  let defined = (line) -> {
+    let binding = match after(line, "let ") {
+      Ok(rest) -> { word_before(rest, "=") }
+      Error(_) -> { Error({}) }
+    }
+    match binding {
+      Ok(name) -> { Ok(name) }
+      Error(_) -> { word_before(line, ":") }
+    }
+  }
+
+  !list_fold(lines(source), {block: [], found: []}, (line, {block, found}) -> {
+    let line = trim_start(line)
+    match after(line, "//") {
+      Ok(comment) -> {
+        let comment = match after(comment, " ") {
+          Ok(comment) -> { comment }
+          Error(_) -> { comment }
+        }
+        {block: [comment, ..block], found}
+      }
+      Error(_) -> {
+        let found = match is_empty(block) {
+          True(_) -> { found }
+          False(_) -> {
+            match defined(line) {
+              Error(_) -> { found }
+              Ok(key) -> {
+                match any(found, (other) -> { !equal(other.key, key) }) {
+                  True(_) -> { found }
+                  False(_) -> {
+                    [{key, value: trim(join(list.reverse(block), "\n"))}, ..found]
+                  }
+                }
+              }
+            }
+          }
+        }
+        {block: [], found}
+      }
+    }
+  }).found
+}
+
+// Naming parameters
+
+// An argument that gets a function to show its next parameter. Records need
+// their fields, because a parameter such as `{a, b}` is taken apart right away.
+let dummy = !fix((self, type) -> {
+  match types.record(type) {
+    Error(_) -> { "{}" }
+    Ok({fields}) -> {
+      let fields = list.map(fields, ({name, type}) -> { concat([name, ": ", self(type)]) })
+      concat(["{", join(fields, ", "), "}"])
+    }
+  }
+})
+
+// What `eyg eval` printed for field `p<index>`: the function's next parameter,
+// or the builtin that it is.
+let answer = (printed, index) -> {
+  let mark = concat(["p", !int_to_string(index), ": "])
+  match !string_split_once(printed, mark) {
+    Error(_) -> { Nothing({}) }
+    Ok({post}) -> {
+      match after(post, "fn(") {
+        Ok(rest) -> {
+          // `$` is a destructured argument, which has no name of its own.
+          let name = !string_split(rest, ")").head
+          match !equal(name, "$") {
+            True(_) -> { Parameter("") }
+            False(_) -> { Parameter(name) }
+          }
+        }
+        Error(_) -> {
+          match after(post, "Partial(Builtin") {
+            Error(_) -> { Nothing({}) }
+            Ok(rest) -> {
+              match !string_split_once(rest, "(identifier: \"") {
+                Error(_) -> { Nothing({}) }
+                Ok({pre: arity, post: rest}) -> {
+                  match !int_parse(arity) {
+                    Ok(_) -> { Builtin(!string_split(rest, "\"").head) }
+                    Error(_) -> { Nothing({}) }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+let is_lowercase_start = (name) -> {
+  let first = !string_split(name, "").head
+  either([!equal(first, "_"), !equal(first, !string_lowercase(first))])
+}
+
+// Ask about functions one argument at a time. Each job is a group of functions
+// from one module, which have been given the same number of arguments:
+//
+//   {prelude, group: List({key, call, waiting, names})}
+//
+// `waiting` holds dummies for the arguments not given yet. Gives a list of
+// `{key, names, builtin}` for the functions that answered.
+let name_parameters = (jobs) -> {
+  let command = ({prelude, group}) -> {
+    let {fields} = !list_fold(group, {fields: [], index: 0}, ({call}, {fields, index}) -> {
+      let field = concat(["p", !int_to_string(index), ": ", call])
+      {fields: [field, ..fields], index: !int_add(index, 1)}
+    })
+    ["eval", "-c", concat(["let m = ", prelude, "\n{", join(fields, ", "), "}"])]
+  }
+
+  !fix((self, jobs, done) -> {
+    match is_empty(jobs) {
+      True(_) -> { done }
+      False(_) -> {
+        let results = zip(jobs, perform Eyg(list.map(jobs, command)))
+        let {jobs, done} = !list_fold(results, {jobs: [], done}, ({left: job, right: result}, {jobs, done}) -> {
+          let {prelude, group} = job
+          let finish = ({key, names}, builtin) -> { {key, names: list.reverse(names), builtin} }
+          match result.ok {
+            True(_) -> {
+              let {open, done} = !list_fold(group, {open: [], done, index: 0}, (item, {open, done, index}) -> {
+                let {key, call, waiting, names} = item
+                let {open, done} = match answer(result.stdout, index) {
+                  Nothing(_) -> { {open, done: [finish(item, ""), ..done]} }
+                  Builtin(name) -> { {open, done: [finish(item, name), ..done]} }
+                  Parameter(name) -> {
+                    let item = {key, call, waiting, names: [name, ..names]}
+                    match !list_pop(waiting) {
+                      Error(_) -> { {open, done: [finish(item, ""), ..done]} }
+                      Ok({head, tail: waiting}) -> {
+                        let call = concat([call, "(", head, ")"])
+                        {open: [{key, call, waiting, names: item.names}, ..open], done}
+                      }
+                    }
+                  }
+                }
+                {open, done, index: !int_add(index, 1)}
+              })
+              match is_empty(open) {
+                True(_) -> { {jobs, done} }
+                False(_) -> { {jobs: [{prelude, group: open}, ..jobs], done} }
+              }
+            }
+            False(_) -> {
+              // One function objected to its dummy argument. Split up to isolate it.
+              let size = list.length(group)
+              match at_most(size, 1) {
+                True(_) -> {
+                  {jobs, done: list.append(list.map(group, (item) -> { finish(item, "") }), done)}
+                }
+                False(_) -> {
+                  let half = match !int_divide(size, 2) {
+                    Ok(half) -> { half }
+                    Error(_) -> { 1 }
+                  }
+                  let {taken, rest} = take(group, half)
+                  {jobs: [{prelude, group: taken}, {prelude, group: rest}, ..jobs], done}
+                }
+              }
+            }
+          }
+        })
+        self(jobs, done)
+      }
+    }
+  })(jobs, [])
+}
+
+// Describing modules
+
+// Flatten nested records into entries such as `list.map`.
+let entries_of = (type) -> {
+  !fix((self, type, path, depth) -> {
+    let nested = match types.record(type) {
+      Error(_) -> { [] }
+      Ok({fields, closed}) -> {
+        match all([closed, at_most(depth, 3)]) {
+          True(_) -> { fields }
+          False(_) -> { [] }
+        }
+      }
+    }
+    match is_empty(nested) {
+      True(_) -> { [{path, type}] }
+      False(_) -> {
+        list.flat_map(nested, ({name, type}) -> {
+          self(type, list.append(path, [name]), !int_add(depth, 1))
+        })
+      }
+    }
+  })(type, [], 0)
+}
+
+let entry = ({path, type, names, builtin, doc, section}) -> {
+  let kind = match types.params(type) {
+    Ok(_) -> { "function" }
+    Error(_) -> { "value" }
+  }
+  {
+    path: join(path, "."),
+    kind,
+    signature: types.show(type, names),
+    effects: types.effects(type),
+    builtin,
+    doc,
+    section
+  }
+}
+
+// Describe many modules at once. Each comes with the argument to give `eyg
+// check`, an expression that evaluates to the module, and any comments.
+let describe = (modules) -> {
+  let commands = list.map(modules, ({target}) -> { ["check", target] })
+  let checked = list.map(zip(modules, perform Eyg(commands)), ({left: module, right: result}) -> {
+    let failed = (error) -> { {module, entries: [], error} }
+    match result.ok {
+      False(_) -> {
+        // Type errors are printed to stdout, others to stderr.
+        let printed = list.filter((text) -> { not(!equal(text, "")) }, [result.stderr, result.stdout])
+        match list.head(printed) {
+          Ok(reason) -> { failed(reason) }
+          Error(_) -> { failed("`eyg check` printed nothing.") }
+        }
+      }
+      True(_) -> {
+        match types.parse(result.stdout) {
+          Ok(type) -> { {module, entries: entries_of(type), error: ""} }
+          Error(reason) -> {
+            failed(concat(["Could not read this type: ", reason, "\n\n", result.stdout]))
+          }
+        }
+      }
+    }
+  })
+
+  // A `readme` field is shown apart from the other entries.
+  let is_readme = ({path, type}) -> {
+    match !equal(path, ["readme"]) {
+      True(_) -> { !equal(type, [Name({name: "String", size: 0})]) }
+      False(_) -> { False({}) }
+    }
+  }
+  let has_readme = list.filter(({entries}) -> { any(entries, is_readme) }, checked)
+  let commands = list.map(has_readme, ({module}) -> {
+    ["eval", "-c", concat(["let m = ", module.prelude, "\nm.readme"])]
+  })
+  let readmes = list.flat_map(zip(has_readme, perform Eyg(commands)), ({left, right}) -> {
+    match json.parse(right.stdout, json.decode.string) {
+      Ok(text) -> { [{id: left.module.id, text}] }
+      // Leave it listed as an ordinary value.
+      Error(_) -> { [] }
+    }
+  })
+  let checked = list.map(checked, ({module, entries, error}) -> {
+    match list.find(({id}) -> { !equal(id, module.id) }, readmes) {
+      Error(_) -> { {module, entries, error, readme: ""} }
+      Ok({text}) -> {
+        let entries = list.filter((entry) -> { not(is_readme(entry)) }, entries)
+        {module, entries, error, readme: text}
+      }
+    }
+  })
+
+  let jobs = list.flat_map(checked, ({module, entries}) -> {
+    let group = list.flat_map(entries, ({path, type}) -> {
+      let odd = any(path, (part) -> {
+        either([not(is_word(part)), not(is_lowercase_start(part))])
+      })
+      match types.params(type) {
+        Error(_) -> { [] }
+        Ok(params) -> {
+          match either([odd, is_empty(path), is_empty(params)]) {
+            True(_) -> { [] }
+            False(_) -> {
+              // The last argument is never given: its name is all we need.
+              let waiting = take(list.map(params, dummy), !int_subtract(list.length(params), 1)).taken
+              let key = {id: module.id, path}
+              [{key, call: join(["m", ..path], "."), waiting, names: []}]
+            }
+          }
+        }
+      }
+    })
+    match is_empty(group) {
+      True(_) -> { [] }
+      False(_) -> { [{prelude: module.prelude, group}] }
+    }
+  })
+  let named = name_parameters(jobs)
+
+  list.map(checked, ({module, entries, error, readme}) -> {
+    let {id, title, group, version, use, comments} = module
+    let named = list.filter(({key}) -> { !equal(key.id, id) }, named)
+    let entries = list.map(entries, ({path, type}) -> {
+      let {names, builtin} = match list.find(({key}) -> { !equal(key.path, path) }, named) {
+        Ok({names, builtin}) -> { {names, builtin} }
+        Error(_) -> { {names: [], builtin: ""} }
+      }
+      let last = !list_fold(path, "", (part, _) -> { part })
+      let doc = match list.find(({key}) -> { !equal(key, last) }, comments) {
+        Ok({value}) -> { value }
+        Error(_) -> { "" }
+      }
+      entry({path, type, names, builtin, doc, section: ""})
+    })
+    {id, title, group, version, use, entries, error, readme}
+  })
+}
+
+let package = ({name, version}) -> {
+  let ref = !string_append("@", name)
+  {
+    id: ref,
+    title: ref,
+    group: "Packages",
+    version,
+    use: ref,
+    target: ref,
+    prelude: ref,
+    comments: []
+  }
+}
+
+let file = ({path, name}) -> {
+  let comments = match read(path) {
+    Ok(source) -> { comments_in(source) }
+    Error(_) -> { [] }
+  }
+  {
+    id: name,
+    title: name,
+    group: "Files",
+    version: 0,
+    use: !string_append("import ", json.encode.string(name)),
+    target: path,
+    prelude: !string_append("import ", json.encode.string(path)),
+    comments
+  }
+}
+
+// Builtins
+
+let guide = {
+  origin: "https://raw.githubusercontent.com",
+  path: "/CrowdHailer/eyg-lang/HEAD/guides/builtins_reference.md"
+}
+
+// The guide supplies the names and notes; the types come from `eyg` itself.
+let parse_guide = (markdown) -> {
+  let {found} = !list_fold(lines(markdown), {found: [], section: ""}, (line, {found, section}) -> {
+    match after(line, "## ") {
+      Ok(heading) -> { {found, section: trim(heading)} }
+      Error(_) -> {
+        // Signatures may contain bars, so the note is in the last cell.
+        let {head, tail} = !string_split(trim(line), "|")
+        let cells = list.reverse([head, ..tail])
+        let name = match list.head(tail) {
+          Error(_) -> { "" }
+          Ok(cell) -> {
+            match after(trim(cell), "`!") {
+              Ok(rest) -> { !string_split(rest, "`").head }
+              Error(_) -> { "" }
+            }
+          }
+        }
+        let {taken, rest} = take(cells, 1)
+        match all([is_word(name), !equal(taken, [""])]) {
+          False(_) -> { {found, section} }
+          True(_) -> {
+            let doc = match list.head(rest) {
+              Ok(note) -> { trim(note) }
+              Error(_) -> { "" }
+            }
+            {found: [{name, section, doc}, ..found], section}
+          }
+        }
+      }
+    }
+  })
+  list.reverse(found)
+}
+
+let describe_builtins = (_) -> {
+  let module = (entries, error) -> {
+    {
+      id: "builtins",
+      title: "Builtins",
+      group: "Language",
+      version: 0,
+      use: "!",
+      entries,
+      error,
+      readme: ""
+    }
+  }
+  let fetched = match get(parse_origin(guide.origin), guide.path, None({})) {
+    Error(reason) -> { Error(reason) }
+    Ok(body) -> {
+      match !string_from_binary(body) {
+        Ok(text) -> { Ok(text) }
+        Error(_) -> { Error("not UTF-8") }
+      }
+    }
+  }
+  match fetched {
+    Error(reason) -> {
+      module([], !string_append("Could not fetch the builtins guide: ", reason))
+    }
+    Ok(markdown) -> {
+      let listed = parse_guide(markdown)
+      let commands = list.map(listed, ({name}) -> { ["check", "-c", !string_append("!", name)] })
+      let entries = list.flat_map(zip(listed, perform Eyg(commands)), ({left, right}) -> {
+        let {name, section, doc} = left
+        match right.ok {
+          False(_) -> { [] }
+          True(_) -> {
+            match types.parse(right.stdout) {
+              Error(_) -> { [] }
+              Ok(type) -> {
+                [entry({path: [name], type, names: [], builtin: "", doc, section})]
+              }
+            }
+          }
+        }
+      })
+      module(entries, "")
+    }
+  }
+}
+
+// Encoding
+
+let encode = (modules) -> {
+  let e = json.encode
+  let string = (key, value) -> { [e.field(key, e.string(value))] }
+  let optional = (key, value) -> {
+    match !equal(value, "") {
+      True(_) -> { [] }
+      False(_) -> { string(key, value) }
+    }
+  }
+  let entry = (entry) -> {
+    e.object(list.flatten([
+      string("path", entry.path),
+      string("kind", entry.kind),
+      string("signature", entry.signature),
+      [e.field("effects", e.array(list.map(entry.effects, e.string)))],
+      optional("builtin", entry.builtin),
+      optional("doc", entry.doc),
+      optional("section", entry.section)
+    ]))
+  }
+  e.array(list.map(modules, (module) -> {
+    let version = match !equal(module.version, 0) {
+      True(_) -> { [] }
+      False(_) -> { [e.field("version", e.integer(module.version))] }
+    }
+    e.object(list.flatten([
+      string("id", module.id),
+      string("title", module.title),
+      string("group", module.group),
+      version,
+      string("use", module.use),
+      [e.field("entries", e.array(list.map(module.entries, entry)))],
+      optional("error", module.error),
+      optional("readme", module.readme)
+    ]))
+  }))
+}
+
+{
+  list_packages,
+  list_files,
+  stamp,
+  comments_in,
+  parse_guide,
+  describe_packages: (packages) -> { describe(list.map(packages, package)) },
+  describe_files: (files) -> { describe(list.map(files, file)) },
+  describe_builtins,
+  encode,
+  encode_string: json.encode.string
+}

@@ -1,0 +1,3 @@
+// Adds things.
+let add = (left, right) -> { !int_add(left, right) }
+{add, fold: !list_fold, nested: {pair: ({a, b}, other) -> { [a, b, other] }}, size: 3}

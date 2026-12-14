@@ -1,0 +1,24 @@
+name = "eyg_docs"
+version = "0.2.0"
+description = "Automatic API docs browser for EYG, written in EYG"
+target = "erlang"
+
+[dependencies]
+gleam_stdlib = ">= 1.3.2 and < 2.0.0"
+gleam_erlang = ">= 1.3.0 and < 2.0.0"
+gleam_http = ">= 4.5.0 and < 5.0.0"
+gleam_httpc = ">= 5.1.0 and < 6.0.0"
+gleam_json = ">= 3.1.0 and < 4.0.0"
+mist = ">= 6.0.3 and < 7.0.0"
+simplifile = ">= 2.7.0 and < 3.0.0"
+filepath = ">= 1.1.2 and < 2.0.0"
+envoy = ">= 1.2.0 and < 2.0.0"
+argv = ">= 1.1.0 and < 2.0.0"
+eyg_parser = ">= 0.6.0 and < 1.0.0"
+eyg_interpreter = ">= 9.2.0 and < 10.0.0"
+eyg_ir = ">= 3.2.0 and < 4.0.0"
+touch_grass = ">= 0.4.4 and < 1.0.0"
+multiformats = ">= 4.1.0 and < 5.0.0"
+gleam_otp = ">= 1.3.0 and < 2.0.0"
+
+[dev_dependencies]

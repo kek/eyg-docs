@@ -1,0 +1,7 @@
+#!/bin/sh
+# Type check the EYG code and run its tests.
+set -eu
+cd "$(dirname "$(dirname "$(readlink -f "$0")")")"
+gleam build
+eyg check eyg/main.eyg >/dev/null
+EYG_DOCS_PROGRAM=eyg/test.eyg exec bin/eyg-docs

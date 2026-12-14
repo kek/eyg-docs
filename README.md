@@ -1,15 +1,15 @@
 # eyg-docs
 
-An automatic API docs browser for [EYG](https://eyg.run). It shows the builtins, every package published on the hub, and your own `.eyg` files.
+An automatic API docs browser for [EYG](https://eyg.run), written in EYG. It shows the builtins, every package published on the hub, and your own `.eyg` files.
 
 ```sh
-node bin/eyg-docs.js                 # docs at http://localhost:4400, with .eyg files from this folder
-node bin/eyg-docs.js ~/src/aoc2026   # files from somewhere else
-node bin/eyg-docs.js -o docs.html    # one self-contained HTML file, no server
-npm test
+bin/eyg-docs                 # docs at http://localhost:4400, with .eyg files from this folder
+bin/eyg-docs ~/src/aoc2026   # files from somewhere else
+bin/eyg-docs -o docs.html    # one self-contained HTML file, no server
+bin/test
 ```
 
-Needs Node 22 or later and the `eyg` command. There are no other dependencies.
+Needs Gleam, Erlang and the `eyg` command. The first run builds the host; run `gleam build` after changing anything in `src/`. Changes in `eyg/` need no build.
 
 ## Using it
 
@@ -37,3 +37,31 @@ Types are simplified from what `eyg check` prints:
 | Readmes | a package's own `readme` field, if it has one |
 
 Packages are read once at startup, so restart to see new releases. Published packages don't carry comments, so only files have descriptions.
+
+## How it is built
+
+The program is in `eyg/`:
+
+| File | What it does |
+|---|---|
+| `main.eyg` | arguments, loading, answering requests |
+| `docs.eyg` | finds packages and files, and asks `eyg` about them |
+| `types.eyg` | parses and prints types |
+| `text.eyg` | string, list and path helpers |
+| `page.html` | the page, with its JavaScript |
+
+The `eyg` command cannot run other programs or listen on a port, so `src/` is a small Gleam host that can. It uses EYG's own parser and interpreter from Hex, and adds these effects:
+
+| Effect | Takes | Gives |
+|---|---|---|
+| `Eyg` | a list of argument lists for `eyg`, run side by side | a list of `{ok, stdout, stderr}` |
+| `Stat` | a path | `Ok({type, size, modified})` or `Error(reason)` |
+| `Listen` | `{host, port}` | `Ok(port)` or `Error(reason)` |
+| `Accept` | `{}` | the next request |
+| `Respond` | `{status, headers, body}` | `{}` |
+
+It also has the standard effects the program uses, such as `ReadFile` and `Fetch`, but not all of those in `eyg`. Package references must be pinned (`@name:version:hash`). `eyg check eyg/main.eyg` still type checks everything.
+
+Requests are answered one at a time. File times are in whole seconds, so two edits within a second that leave a file the same size count as one.
+
+`old-node/` is the earlier version, in Node.
