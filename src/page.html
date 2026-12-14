@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EYG docs</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#fbfcfa, #141815);
+  --side: light-dark(#f1f4ef, #191e1a);
+  --text: light-dark(#1d241f, #dfe6e0);
+  --soft: light-dark(#5a655d, #97a39a);
+  --line: light-dark(#dce2da, #2b332d);
+  --accent: light-dark(#23703c, #7fce95);
+  --tint: light-dark(#e1eee3, #223228);
+  --type: light-dark(#8a4b12, #e0ae78);
+  --var: light-dark(#6a3fa0, #c0a3ee);
+  --bad: light-dark(#a12c2c, #f09a92);
+  --mono: ui-monospace, "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.55 system-ui, sans-serif; }
+a { color: inherit; text-decoration: none; }
+a:hover { text-decoration: underline; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#app { display: grid; grid-template-columns: 17rem minmax(0, 1fr); min-height: 100vh; }
+aside { background: var(--side); border-right: 1px solid var(--line); height: 100vh; position: sticky; top: 0; overflow-y: auto; padding: 1rem; }
+aside h2 { font-size: .8rem; font-weight: 600; color: var(--soft); margin: 1.25rem .5rem .25rem; }
+aside a { display: block; padding: .2rem .5rem; border-radius: 5px; font: .875rem/1.5 var(--mono); overflow-wrap: anywhere; }
+aside a:hover { background: var(--tint); text-decoration: none; }
+aside a[aria-current] { background: var(--tint); color: var(--accent); font-weight: 600; }
+aside .sections a { padding-left: 1.5rem; font-size: .8125rem; color: var(--soft); }
+aside .broken::after { content: " error"; color: var(--bad); font-size: .75rem; }
+input { width: 100%; padding: .5rem .65rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; font-size: .9375rem; }
+main { padding: 2rem clamp(1rem, 4vw, 3.5rem) 6rem; max-width: 62rem; width: 100%; }
+h1 { font: 600 1.6rem/1.2 var(--mono); margin: 0; overflow-wrap: anywhere; }
+main h2 { font: 600 1.15rem/1.3 var(--mono); margin: 2.5rem 0 0; padding-bottom: .4rem; border-bottom: 1px solid var(--line); scroll-margin-top: 1rem; }
+.lead { color: var(--soft); margin: .35rem 0 0; }
+article { padding: 1rem 0; border-bottom: 1px solid var(--line); scroll-margin-top: 1rem; }
+article.target { background: var(--tint); box-shadow: -.75rem 0 var(--tint), .75rem 0 var(--tint); }
+article h3 { font: 600 1rem/1.4 var(--mono); margin: 0; display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: baseline; overflow-wrap: anywhere; }
+article h3 a { color: var(--accent); }
+.note { font: .8125rem/1.4 system-ui, sans-serif; color: var(--soft); font-weight: 400; }
+button { font: .8125rem/1.4 system-ui, sans-serif; color: var(--soft); background: none; border: 0; padding: 0; margin-left: auto; cursor: pointer; }
+button:hover { color: var(--accent); text-decoration: underline; }
+pre { font: .875rem/1.55 var(--mono); margin: .35rem 0 0; overflow-x: auto; }
+pre.box { background: var(--side); border: 1px solid var(--line); border-radius: 6px; padding: .75rem 1rem; margin-top: 1rem; }
+pre.error { color: var(--bad); }
+.t { color: var(--type); } .v { color: var(--var); } .p { color: var(--soft); }
+.doc { margin: .45rem 0 0; max-width: 68ch; white-space: pre-line; }
+details { margin-top: 1rem; }
+summary { cursor: pointer; color: var(--soft); }
+code { font-family: var(--mono); font-size: .9em; }
+@media (max-width: 720px) {
+  #app { grid-template-columns: minmax(0, 1fr); }
+  aside { height: auto; max-height: 45vh; position: static; border-right: 0; border-bottom: 1px solid var(--line); }
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside>
+    <input id="search" type="search" placeholder="Search (press /)" aria-label="Search names and types" autocomplete="off" spellcheck="false">
+    <nav id="nav" aria-label="Modules"></nav>
+  </aside>
+  <main id="main"></main>
+</div>
+<script>
+const { modules, stamp } = /*DATA*/null;
+const nav = document.getElementById("nav");
+const main = document.getElementById("main");
+const search = document.getElementById("search");
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter((c) => c != null));
+  return node;
+}
+
+const linkTo = (module, path = "") => `#${encodeURIComponent(module.id)}${path && "/" + encodeURIComponent(path)}`;
+const sectionOf = (entry) => entry.section ?? entry.path.split(".").slice(0, -1).join(".");
+
+function sectionsOf(module) {
+  const sections = Map.groupBy(module.entries, sectionOf);
+  return [...sections].sort(([a], [b]) => (a === "" ? -1 : b === "" ? 1 : 0));
+}
+
+// Colour a signature: types start with a capital, variables are one letter.
+function signature(text) {
+  const pre = el("pre");
+  let at = 0;
+  for (const match of text.matchAll(/(\w+:)|([A-Z]\w*)|\b([a-z]\d*)\b|(->|\||\.\.)/g)) {
+    pre.append(text.slice(at, match.index));
+    const kind = match[2] ? "t" : match[3] ? "v" : match[4] ? "p" : null;
+    pre.append(kind ? el("span", { className: kind }, match[0]) : match[0]);
+    at = match.index + match[0].length;
+  }
+  pre.append(text.slice(at));
+  return pre;
+}
+
+// Text with `code` spans.
+function prose(text) {
+  return text.split(/`([^`\n]+)`/).map((part, i) => (i % 2 ? el("code", {}, part) : part));
+}
+
+function usage(module, entry) {
+  if (module.use === "!") return "!" + entry.path;
+  const full = entry.path ? "." + entry.path : "";
+  return module.use.startsWith("import") ? `let m = ${module.use}\nm${full}` : module.use + full;
+}
+
+function copyButton(text) {
+  const button = el("button", { type: "button", title: text }, "Copy");
+  button.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = "Copied";
+    } catch {
+      button.textContent = "Could not copy";
+    }
+    setTimeout(() => (button.textContent = "Copy"), 1200);
+  };
+  return button;
+}
+
+function entryView(module, entry, label) {
+  const builtins = modules.find((m) => m.id === "builtins");
+  const known = builtins?.entries.some((e) => e.path === entry.builtin);
+  return el(
+    "article",
+    { id: entry.path || "result" },
+    el(
+      "h3",
+      {},
+      el("a", { href: linkTo(module, entry.path || "result") }, label),
+      entry.effects.length ? el("span", { className: "note" }, "performs " + entry.effects.join(", ")) : null,
+      entry.builtin
+        ? el("span", { className: "note" }, "same as ",
+            known ? el("a", { href: linkTo(builtins, entry.builtin) }, "!" + entry.builtin) : "!" + entry.builtin)
+        : null,
+      copyButton(usage(module, entry)),
+    ),
+    signature(entry.signature),
+    entry.doc ? el("p", { className: "doc" }, ...prose(entry.doc)) : null,
+  );
+}
+
+function moduleView(module) {
+  const count = module.entries.length;
+  const parts = [
+    el("h1", {}, module.title),
+    el("p", { className: "lead" }, [
+      module.version && `Version ${module.version}`,
+      !module.error && `${count} ${count === 1 ? "entry" : "entries"}`,
+    ].filter(Boolean).join(", ")),
+  ];
+  if (module.error) parts.push(el("pre", { className: "box error" }, module.error));
+  if (module.readme) {
+    parts.push(el("details", {}, el("summary", {}, "Readme"), el("pre", { className: "box" }, module.readme)));
+  }
+  for (const [name, entries] of sectionsOf(module)) {
+    if (name) parts.push(el("h2", { id: "section:" + name }, name));
+    for (const entry of entries) {
+      const last = entry.path.split(".").at(-1);
+      parts.push(entryView(module, entry, module.use === "!" ? "!" + last : last || "The value of this file"));
+    }
+  }
+  return parts;
+}
+
+function searchView(query) {
+  const words = query.toLowerCase().split(/\s+/);
+  const squash = (s) => s.toLowerCase().replace(/\s+/g, "");
+  const hits = [];
+  for (const module of modules) {
+    for (const entry of module.entries) {
+      const name = `${module.title} ${usage(module, entry)}`.toLowerCase();
+      const last = entry.path.split(".").at(-1).toLowerCase();
+      const signature = squash(entry.signature);
+      const doc = (entry.doc ?? "").toLowerCase();
+      const inAll = words.every((w) => name.includes(w) || signature.includes(w) || doc.includes(w));
+      if (!inAll && !signature.includes(squash(query))) continue;
+      const rank = last === words[0] ? 0 : last.startsWith(words[0]) ? 1 : last.includes(words[0]) ? 2 : 3;
+      hits.push({ module, entry, rank });
+    }
+  }
+  hits.sort((a, b) => a.rank - b.rank);
+  const label = ({ module, entry }) =>
+    module.use === "!" ? "!" + entry.path : `${module.title}${entry.path && "." + entry.path}`;
+  return [
+    el("h1", {}, `${hits.length} ${hits.length === 1 ? "result" : "results"}`),
+    el("p", { className: "lead" }, hits.length ? `for “${query}”` : `Nothing matches “${query}”. Try a name like map, or a type like List(a).`),
+    ...hits.slice(0, 100).map((hit) => entryView(hit.module, hit.entry, label(hit))),
+    hits.length > 100 ? el("p", { className: "lead" }, "Showing the first 100. Add a word to narrow it down.") : null,
+  ].filter(Boolean);
+}
+
+function drawNav(current) {
+  nav.replaceChildren();
+  for (const [group, members] of Map.groupBy(modules, (m) => m.group)) {
+    nav.append(el("h2", {}, group));
+    for (const module of members) {
+      const link = el("a", { href: linkTo(module), className: module.error ? "broken" : "" }, module.title);
+      nav.append(link);
+      if (module !== current) continue;
+      link.setAttribute("aria-current", "page");
+      const names = sectionsOf(module).map(([name]) => name).filter(Boolean);
+      nav.append(el("div", { className: "sections" },
+        ...names.map((name) => el("a", { href: linkTo(module, "section:" + name) }, name))));
+    }
+  }
+}
+
+let shown = null;
+function draw() {
+  const query = search.value.trim();
+  if (query) {
+    shown = null;
+    drawNav(null);
+    main.replaceChildren(...searchView(query));
+    return;
+  }
+  const [id, path] = location.hash.slice(1).split("/").map(decodeURIComponent);
+  const module = modules.find((m) => m.id === id) ?? modules.find((m) => m.id === "@standard") ?? modules[0];
+  if (shown !== module) {
+    shown = module;
+    drawNav(module);
+    main.replaceChildren(...moduleView(module));
+    document.title = `${module.title} · EYG docs`;
+    scrollTo(0, 0);
+  }
+  main.querySelector(".target")?.classList.remove("target");
+  const target = path && document.getElementById(path);
+  if (target) {
+    if (target.tagName === "ARTICLE") target.classList.add("target");
+    target.scrollIntoView();
+  }
+}
+
+addEventListener("hashchange", () => {
+  search.value = "";
+  draw();
+});
+// A link to the page already in the address bar fires no hashchange.
+document.addEventListener("click", (event) => {
+  const link = event.target.closest("a");
+  if (link && link.hash === location.hash && search.value) {
+    search.value = "";
+    draw();
+  }
+});
+search.addEventListener("input", () => {
+  draw();
+  scrollTo(0, 0);
+});
+addEventListener("keydown", (event) => {
+  if (event.key === "/" && document.activeElement !== search) {
+    event.preventDefault();
+    search.focus();
+    search.select();
+  } else if (event.key === "Escape" && document.activeElement === search) {
+    search.value = "";
+    search.blur();
+    draw();
+  }
+});
+draw();
+
+if (stamp !== null) {
+  setInterval(async () => {
+    try {
+      const response = await fetch("/stamp");
+      if (response.ok && (await response.text()) !== stamp) location.reload();
+    } catch {
+      // The server has stopped. Keep showing what we have.
+    }
+  }, 1500);
+}
+</script>
+</body>
+</html>
