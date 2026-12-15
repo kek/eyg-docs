@@ -64,4 +64,4 @@ It also has the standard effects the program uses, such as `ReadFile` and `Fetch
 
 Requests are answered one at a time. File times are in whole seconds, so two edits within a second that leave a file the same size count as one.
 
-`old-node/` is the earlier version, in Node.
+The earlier version, in Node, is the first commit in this history.
